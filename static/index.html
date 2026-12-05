@@ -173,25 +173,6 @@ function rateStr(r) {
   return esc(fmt(r.mbps, 0) + " Mb/s · " + p + bits.join(" "));
 }
 
-function spark(canvas, series, color) {
-  const dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
-  canvas.width = w * dpr; canvas.height = h * dpr;
-  const g = canvas.getContext("2d"); g.scale(dpr, dpr);
-  const cs = getComputedStyle(document.body);
-  g.strokeStyle = cs.getPropertyValue("--line"); g.beginPath(); g.moveTo(0, h - .5); g.lineTo(w, h - .5); g.stroke();
-  if (!series || series.length < 2) return;
-  const t0 = series[0][0], t1 = series[series.length - 1][0];
-  const vs = series.map(p => p[1]), lo = Math.min(...vs), hi = Math.max(...vs, lo + 1e-9);
-  g.strokeStyle = cs.getPropertyValue(color); g.lineWidth = 1.5; g.beginPath();
-  series.forEach(([t, v], i) => {
-    const x = (t - t0) / Math.max(1e-9, t1 - t0) * (w - 2) + 1, y = h - 4 - (v - lo) / (hi - lo) * (h - 10);
-    i ? g.lineTo(x, y) : g.moveTo(x, y);
-  });
-  g.stroke();
-  g.fillStyle = cs.getPropertyValue("--muted"); g.font = "10px system-ui";
-  g.fillText(fmt(hi, 1), 2, 10); g.fillText(fmt(lo, 1), 2, h - 5);
-}
-
 /** "Busy 66 %" with a bar split like the airtime graph below it: TX, RX, other busy. */
 function busyBar(r) {
   const b = Math.min(100, r.busy_pct || 0), tx = Math.min(r.tx_pct || 0, b), rx = Math.min(r.rx_pct || 0, b - tx), other = Math.max(0, b - tx - rx);
@@ -236,7 +217,6 @@ function renderRadios(st) {
 }
 
 function linkCard(s, l) {
-  const k = `sta:${s.mac}:l${l.id}`;
   return `<div class="card">
     <div><span class="band ${bandCls(l.band)}">${esc(l.band || "link")}</span> link ${l.id}
       <span class="muted">${l.channel != null ? "ch " + esc(l.channel) : ""} ${esc(l.addr || "")}</span></div>
@@ -245,8 +225,7 @@ function linkCard(s, l) {
       <span>TX</span><span>${fmt(l.mbps_tx, 1, " Mb/s")}</span>
       <span>Retries</span><span>${fmt(l.retry_pct, 1, " %")}</span>
       <span>Rate</span><span>${rateStr(l.tx_rate)}</span>
-    </div>
-    <canvas data-h="${esc(k + ":tx")}" data-c="--${bandCls(l.band)}"></canvas></div>`;
+    </div></div>`;
 }
 
 function renderStas(st) {
@@ -264,19 +243,86 @@ function renderStas(st) {
       h += `<tr class="detail"><td colspan="9">
         <div class="muted">connected ${fmt(s.connected_s, 0, " s")} · inactive ${fmt(s.inactive_ms, 0, " ms")}
           · chains ${esc((s.chains || []).join(", ") || "–")}${s.airtime_weight ? " · airtime weight " + s.airtime_weight : ""} · ${s.authorized ? "authorized" : ""}</div>
-        <div class="links" style="margin-top:8px">
-          <div class="card"><div>total throughput</div>
-            <canvas data-h="sta:${esc(s.mac)}:tx" data-c="--accent"></canvas></div>
-          <div class="card"><div>signal</div>
-            <canvas data-h="sta:${esc(s.mac)}:sig" data-c="--accent"></canvas></div>
-          <div class="card"><div>SNR (dB)</div>
-            <canvas data-h="sta:${esc(s.mac)}:snr" data-c="--accent"></canvas></div>
-          ${s.links.map(l => linkCard(s, l)).join("")}
-        </div></td></tr>`;
+        ${s.links.length ? `<div class="links" style="margin-top:8px">${s.links.map(l => linkCard(s, l)).join("")}</div>` : ""}
+        <div data-stav="${esc(s.mac)}"></div></td></tr>`;
     }
   }
   $("stas").innerHTML = st.stations.length ? h : '<tr><td class="muted">no stations associated</td></tr>';
+  // the chart blocks live outside the rebuilt HTML so their canvases keep hover handlers and hover state
+  const byMac = new Map(st.stations.map(s => [s.mac, s]));
+  for (const mac of [...staViews.keys()]) if (!open.has(mac) || !byMac.has(mac)) staViews.delete(mac);
+  $("stas").querySelectorAll("div[data-stav]").forEach(ph => {
+    const v = staView(ph.dataset.stav);
+    ph.replaceWith(v.el); v.s = byMac.get(v.mac); v.update();
+  });
 }
+
+// ---- station detail: Download / Upload / Signal / SNR, laid out like the Traffic charts, hover synced across all four.
+// Raw samples only (the daemon keeps ~10 min of them; signal and SNR are not stored in the averaged tiers).
+const STA_RANGE = 600;
+const staViews = new Map();   // mac -> chart block
+const nanStr = (v, f) => Number.isNaN(v) ? "–" : f(v);
+const fmtDbm = v => Math.round(v) + " dBm", fmtDb = v => Math.round(v) + " dB";
+/** y range for a line chart: whole multiples of `step` around the data, `def` when there is none. */
+function lineBounds(arrs, step, def, floor = -Infinity) {
+  const v = arrs.flat().filter(x => !Number.isNaN(x));
+  if (!v.length) return def;
+  let lo = Math.max(floor, Math.floor((Math.min(...v) - 2) / step) * step), hi = Math.ceil((Math.max(...v) + 2) / step) * step;
+  if ((hi - lo) / step % 2) lo > floor ? lo -= step : hi += step;   // even number of steps: the mid gridline lands on a round value
+  return [lo, hi];
+}
+function staView(mac) {
+  let v = staViews.get(mac);
+  if (v) return v;
+  const el = document.createElement("div");
+  el.className = "card"; el.style.marginTop = "8px";
+  const cv = (r, what) => `<canvas data-r="${r}" class="chart sm" tabindex="0" role="img" aria-label="${what} of ${esc(mac)} over the last ${fmtSpan(STA_RANGE)}"></canvas>`;
+  el.innerHTML = `<h2>Last ${fmtSpan(STA_RANGE)} <span class="muted" style="text-transform:none">(hover for values)</span></h2>
+    <div class="pt"><b>Download</b> <span class="muted">AP → station</span></div>${cv("down", "Download throughput")}
+    <div class="pt"><b>Upload</b> <span class="muted">station → AP</span></div>${cv("up", "Upload throughput")}
+    <div class="pt"><b>Signal</b> <span class="muted">dBm, as heard by the AP</span></div>${cv("sig", "Signal")}
+    <div class="pt"><b>SNR</b> <span class="muted">dB above the link's noise floor</span></div>${cv("snr", "SNR")}
+    <div class="legend static" data-r="legend"></div>`;
+  const R = n => el.querySelector(`[data-r="${n}"]`);
+  const P = {down: {cv: R("down"), fmtY: fmtRate}, up: {cv: R("up"), fmtY: fmtRate},
+    sig: {cv: R("sig"), fmtY: fmtDbm}, snr: {cv: R("snr"), fmtY: fmtDb, xlabels: true}};
+  v = {el, mac, hover: -1, s: null};
+  const draw = () => { for (const o of Object.values(P)) { o.hover = v.hover; drawPanel(o); } };
+  v.update = () => {
+    if (v.hover >= 0 || !v.s) return;   // frozen while the pointer is on it
+    const s = v.s, g = makeGrid(P.down.cv.clientWidth - 64, srvNow, STA_RANGE, null), b = k => bucket(hist[k] || [], g);
+    const base = "sta:" + mac;
+    // one series per MLO link (coloured by band), else the station itself
+    const ser = s.links.length ? s.links.map((l, j) => ({label: `${l.band || "?"} link ${l.id}`, color: BAND_VAR[l.band] || "--s" + (j % NSLOT + 1),
+      tx: b(`${base}:l${l.id}:tx`), sig: b(`${base}:l${l.id}:sig`), snr: b(`${base}:l${l.id}:snr`)}))
+      : [{label: "station", color: "--accent", tx: b(base + ":tx"), sig: b(base + ":sig"), snr: b(base + ":snr")}];
+    const rx = b(base + ":rx"), txTot = s.links.length ? Array.from({length: g.n}, (_, i) => ser.reduce((a, d) => a + (d.tx[i] > 0 ? d.tx[i] : 0), 0)) : ser[0].tx;
+    const has = Array.from({length: g.n}, (_, i) => !Number.isNaN(rx[i]) || ser.some(d => ["tx", "sig", "snr"].some(k => !Number.isNaN(d[k][i]))));
+    const colors = ser.map(d => d.color), ev = evMarks(g), upC = s.links.length ? "--s3" : "--accent";   // upload is the station total: not a link colour
+    const [slo, shi] = lineBounds(ser.map(d => d.sig), 10, [-90, -30]), [nlo, nhi] = lineBounds(ser.map(d => d.snr), 10, [0, 60], 0);
+    Object.assign(P.down, {g, has, events: ev, colors, stacks: i => ser.map(d => d.tx[i]), max: niceMax(Math.max(0, ...txTot.filter(x => x >= 0)))});
+    Object.assign(P.up, {g, has, events: ev, colors: [upC], stacks: i => [rx[i]], max: niceMax(Math.max(0, ...rx.filter(x => x >= 0)))});
+    Object.assign(P.sig, {g, has, events: ev, colors, lines: ser.map(d => d.sig), min: slo, max: shi});
+    Object.assign(P.snr, {g, has, events: ev, colors, lines: ser.map(d => d.snr), min: nlo, max: nhi});
+    Object.assign(v, {g, ser, rx, txTot, has});
+    R("legend").innerHTML = s.links.length ? ser.map(d => `<span><i class="sw" style="background:var(${d.color})"></i>${esc(d.label)}</span>`).join("")
+      + `<span><i class="sw" style="background:var(${upC})"></i>upload (station total)</span>` : "";
+    draw();
+  };
+  const tip = (i, x, y) => {
+    const mlo = v.s.links.length > 0;
+    const rows = v.ser.map(d => ({color: d.color, name: d.label, vals: [nanStr(d.tx[i], fmtRate), mlo ? "" : nanStr(v.rx[i], fmtRate), nanStr(d.sig[i], fmtDbm), nanStr(d.snr[i], fmtDb)]}));
+    if (mlo) rows.push({name: "Total", total: true, vals: [fmtRate(v.txTot[i]), nanStr(v.rx[i], fmtRate), "", ""]});
+    if (!v.has[i]) rows.splice(0, rows.length, {name: "no data", vals: ["", "", "", ""]});
+    const a = v.g.t0 + i * v.g.colSec;
+    showTip(colRange(v.g)(i), ["↓ down", "↑ up", "signal", "SNR"], rows, evMarks({t0: a, t1: a + v.g.colSec}).map(e => e.msg), x, y);
+  };
+  for (const o of Object.values(P)) attach(o, (i, x, y) => { if (!v.g) return; v.hover = i; draw(); tip(i, x, y); },
+    () => { if (v.hover < 0) return; v.hover = -1; hideTip(); v.update(); });
+  staViews.set(mac, v);
+  return v;
+}
+const updateStaViews = () => staViews.forEach(v => v.update());
 
 function renderHw(st) {
   const txs = st.hw.flatMap(h => h.tx.map(t => ({...t, dev: h.phy})));
@@ -300,10 +346,6 @@ function renderHw(st) {
     if (h.rdd) m += `<h2 style="margin-top:12px">DFS background radar (rdd_monitor)</h2><pre>${esc(h.rdd)}</pre>`;
   }
   $("misc").innerHTML = m || '<div class="muted">nothing to show</div>';
-}
-
-function drawSparks() {
-  document.querySelectorAll("canvas[data-h]").forEach(c => spark(c, hist[c.dataset.h], c.dataset.c));
 }
 
 
@@ -408,13 +450,16 @@ function hatchPattern(c, color) {
   return c.createPattern(h, "repeat");
 }
 
-/** o: {cv, g, stacks(i)->[value per series], colors[], max, fmtY, has[], hover, xlabels, events[]}; sets o.lay. */
+/**
+ * o: {cv, g, stacks(i)->[value per series], colors[], max, fmtY, has[], hover, xlabels, events[]}; sets o.lay.
+ * With o.lines ([values per column] per series) it draws lines over o.min..o.max instead of stacked bars.
+ */
 function drawPanel(o) {
   const cv = o.cv, dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
   if (!W) return;
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
   const c = cv.getContext("2d"); c.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const ML = 58, MR = 6, MT = 8, MB = o.xlabels ? 20 : 6, pw = W - ML - MR, ph = H - MT - MB, cw = pw / o.g.n;
+  const lo = o.min || 0, ML = 58, MR = 6, MT = 8, MB = o.xlabels ? 20 : 6, pw = W - ML - MR, ph = H - MT - MB, cw = pw / o.g.n;
   o.lay = {ML, MT, pw, ph, cw};
   const line = cssv("--line"), muted = cssv("--muted"), card = cssv("--card");
   c.font = "11px system-ui, sans-serif"; c.lineWidth = 1; c.strokeStyle = line; c.fillStyle = muted;
@@ -422,7 +467,7 @@ function drawPanel(o) {
   for (const f of [0, .5, 1]) {
     const y = Math.round(MT + ph - f * ph) + .5;
     c.beginPath(); c.moveTo(ML, y); c.lineTo(W - MR, y); c.stroke();
-    c.fillText(o.fmtY(o.max * f), ML - 6, Math.min(Math.max(y, MT + 6), MT + ph - 4));
+    c.fillText(o.fmtY(lo + (o.max - lo) * f), ML - 6, Math.min(Math.max(y, MT + 6), MT + ph - 4));
   }
   const first = o.has.indexOf(true), nd = first < 0 ? o.g.n : first;
   if (nd > 0) {
@@ -430,7 +475,23 @@ function drawPanel(o) {
     if (first < 0) { c.fillStyle = muted; c.textAlign = "center"; c.fillText("no data yet", ML + pw / 2, MT + ph / 2); }
   }
   const cols = o.colors.map(cssv), bw = Math.max(1, cw - (cw >= 4 ? 1 : 0));
-  for (let i = 0; i < o.g.n; i++) {
+  if (o.lines) {
+    c.lineWidth = 1.5; c.lineJoin = "round";
+    const Y = v => MT + ph - Math.max(0, Math.min(1, (v - lo) / (o.max - lo))) * ph;
+    o.lines.forEach((vals, j) => {
+      c.strokeStyle = c.fillStyle = cols[j]; c.beginPath();
+      let pen = false;
+      vals.forEach((v, i) => {
+        if (Number.isNaN(v)) { pen = false; return; }
+        const x = ML + (i + .5) * cw, y = Y(v);
+        if (Number.isNaN(vals[i - 1] ?? NaN) && Number.isNaN(vals[i + 1] ?? NaN)) c.fillRect(x - 1.5, y - 1.5, 3, 3);   // lone sample
+        pen ? c.lineTo(x, y) : c.moveTo(x, y); pen = true;
+      });
+      c.stroke();
+    });
+    c.lineWidth = 1;
+  }
+  else for (let i = 0; i < o.g.n; i++) {
     const vals = o.stacks(i), x = ML + i * cw;
     let y = MT + ph;
     for (let j = 0; j < vals.length; j++) {
@@ -734,7 +795,7 @@ function showTab(name) {
   try { sessionStorage.setItem("mt7996tab", name); } catch (e) {}
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   (name === "live" ? liveView : histView).refresh(false);
-  if (name === "live") drawSparks();
+  if (name === "live") updateStaViews();
 }
 document.querySelector("nav.tabs").addEventListener("click", ev => { const b = ev.target.closest("button[data-tab]"); if (b) showTab(b.dataset.tab); });
 addEventListener("hashchange", () => showTab(location.hash.slice(1)));
@@ -863,7 +924,6 @@ async function tick() {
     $("errors").innerHTML = st.errors.map(e => `<p class="err">⚠ ${esc(e)}</p>`).join("");
     renderCtl(st); renderRadios(st); renderStas(st); renderPlan(st); renderAirtime(st); renderSteer(st); renderHw(st);
     await pollEvents().catch(() => {});
-    drawSparks();
     for (const v of views) await v.refresh(false);
   } catch (e) {
     $("errors").innerHTML = `<p class="err">⚠ cannot reach daemon: ${esc(e.message)}</p>`;
@@ -877,9 +937,9 @@ $("stas").addEventListener("click", ev => {
   const mac = tr.dataset.mac;
   open.has(mac) ? open.delete(mac) : open.add(mac);
   // re-render immediately from the last fetch
-  fetch("/api/state").then(r => r.json()).then(st => { renderStas(st); drawSparks(); });
+  fetch("/api/state").then(r => r.json()).then(renderStas);
 });
-addEventListener("resize", () => { drawSparks(); views.forEach(v => v.redraw()); });
+addEventListener("resize", () => { updateStaViews(); views.forEach(v => v.redraw()); });
 let startTab = "live";
 try { startTab = sessionStorage.getItem("mt7996tab") || "live"; } catch (e) {}
 showTab(location.hash.slice(1) || startTab);

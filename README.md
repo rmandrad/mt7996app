@@ -6,8 +6,8 @@ It shows what MLO (multi-link operation) is actually doing and helps you tune th
 **Monitoring (read-only)**
 
 - **Radios / links** - channel, width, TX power, noise floor and airtime busy/tx/rx % per link (2.4 / 5 / 6 GHz).
-- **Stations** - signal, **SNR**, throughput, retry ratio and rates; MLO clients expand into a per-link breakdown with
-  history graphs. Per-link numbers come straight from nl80211 (the kernel's `NL80211_ATTR_MLO_LINKS`), because `iw`
+- **Stations** - signal, **SNR**, throughput, retry ratio and rates; click a station for its last 10 min of download,
+  upload, signal and SNR (per link for MLO clients), drawn like the traffic charts. Per-link numbers come straight from nl80211 (the kernel's `NL80211_ATTR_MLO_LINKS`), because `iw`
   prints an MLO client as one aggregated record.
 - **Traffic history** - client throughput per band or per station as stacked bars (download up, upload below),
   with a hover tooltip, legend, and totals / average / 95th percentile / peak for the shown period, plus airtime
@@ -39,6 +39,12 @@ Written in Rust (`serde`, `regex`, `tiny_http`, `libc`); the web UI is a single 
 > `mt7996app --check` is a read-only self-test for exactly these, see [First run on hardware](#first-run-on-hardware---check).
 > See also [Known limitations](#known-limitations).
 
+**Getting it onto a router**: build on any Linux / macOS machine (cross-compiling for the BPI-R4's aarch64), copy
+the one binary to the router, and run it there. The web UI is compiled into the binary, so there is nothing else to
+copy. Steps: [Build](#build) → [Cross-compile](#cross-compile-for-the-bpi-r4-aarch64) →
+[Install on the router](#install-on-the-router) → [Run it](#run-it) (systemd / OpenWrt service) →
+[Updating](#updating-an-installed-copy).
+
 ## Screenshots
 
 All screenshots were taken in `--demo` mode (synthetic data, see [Try it without hardware](#try-it-without-hardware)),
@@ -52,8 +58,8 @@ follows the browser's light / dark setting.
   <img src="docs/screenshots/dashboard-live-dark.png" alt="Live tab, dark theme" width="49%">
 </p>
 
-**MLO clients** expand into one card per link (signal, rate, retries and a history graph each), next to the
-aggregate throughput, signal and SNR of the client:
+**Stations** expand into a card per link (signal, rate, retries) and the client's last 10 min of download, upload,
+signal and SNR, one series per link for MLO clients; hover any of the four for the values at that time:
 
 ![A MLO station expanded into its 2.4 / 5 / 6 GHz links](docs/screenshots/stations-mlo.png)
 
@@ -174,6 +180,9 @@ ssh root@<router> 'opkg install iw || apt install iw'   # whichever your distro 
 ssh root@<router> 'mt7996app --once'                    # quick sanity check
 ```
 
+The router needs nothing besides `iw` (and optionally `hostapd_cli`, `ip`): the musl binary is static and carries the
+web UI. Build on the router itself instead (Debian / Armbian with `rustup`) with the plain `cargo build --release`.
+
 `--once` samples twice and prints a text summary (add `--json` for the full state), which is the quickest way to
 check that `iw` and debugfs are being read correctly.
 
@@ -251,6 +260,22 @@ start_service() {
     procd_close_instance
 }
 ```
+
+### Updating an installed copy
+
+Build again on the build host (any change, including to `static/index.html`, needs a rebuild: the page is embedded
+with `include_str!`), then replace the binary. Copy it next to the old one and rename it, because a running binary
+cannot be overwritten in place (`Text file busy`):
+
+```sh
+cross build --release --target aarch64-unknown-linux-musl
+scp target/aarch64-unknown-linux-musl/release/mt7996app root@<router>:/usr/local/bin/mt7996app.new
+ssh root@<router> 'mv /usr/local/bin/mt7996app.new /usr/local/bin/mt7996app && systemctl restart mt7996app'
+# OpenWrt: ... && /etc/init.d/mt7996app restart
+```
+
+The restart sends `SIGTERM`, so with `--history-file` the history is saved first and reloaded by the new binary.
+Reload the dashboard in the browser to get the new UI.
 
 ### Traffic history
 
