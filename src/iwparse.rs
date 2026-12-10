@@ -4,6 +4,7 @@
 //! unknown lines are ignored and missing fields stay `None`.
 use crate::model::*;
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 macro_rules! re {
@@ -313,6 +314,44 @@ pub fn parse_scan_dump(text: &str) -> Vec<Bss> {
     out
 }
 
+/// Parse the kernel's `/proc/net/arp` (IPv4 only) into MAC (lowercase) → addresses. Incomplete
+/// entries (flags 0x0) are skipped.
+pub fn parse_arp(text: &str) -> HashMap<String, Vec<String>> {
+    let mut m: HashMap<String, Vec<String>> = HashMap::new();
+    for line in text.lines().skip(1) {
+        let c: Vec<&str> = line.split_whitespace().collect();
+        if c.len() < 4 || c[3] == "00:00:00:00:00:00" || u32::from_str_radix(c[2].trim_start_matches("0x"), 16).unwrap_or(0) & 2 == 0 {
+            continue;
+        }
+        m.entry(c[3].to_lowercase()).or_default().push(c[0].to_string());
+    }
+    m
+}
+
+/// Parse `ip neigh show` (IPv4 and IPv6) into MAC (lowercase) → addresses, IPv4 first, then
+/// global IPv6, then link-local IPv6. Entries without a link-layer address or in the FAILED /
+/// INCOMPLETE state are skipped.
+pub fn parse_neigh(text: &str) -> HashMap<String, Vec<String>> {
+    let mut m: HashMap<String, Vec<String>> = HashMap::new();
+    for line in text.lines() {
+        let c: Vec<&str> = line.split_whitespace().collect();
+        let Some(ip) = c.first() else { continue };
+        let Some(mac) = c.iter().position(|w| *w == "lladdr").and_then(|i| c.get(i + 1)) else { continue };
+        if !crate::util::is_mac(mac) || matches!(c.last(), Some(&"FAILED") | Some(&"INCOMPLETE")) {
+            continue;
+        }
+        let v = m.entry(mac.to_lowercase()).or_default();
+        if !v.iter().any(|x| x == ip) {
+            v.push(ip.to_string());
+        }
+    }
+    let rank = |a: &str| if !a.contains(':') { 0 } else if a.to_lowercase().starts_with("fe80:") { 2 } else { 1 };
+    for v in m.values_mut() {
+        v.sort_by_key(|a| rank(a));
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +452,31 @@ mod tests {
         // station-level keys after a link block stay on the station
         assert_eq!(v[1].stats.connected_s, Some(5));
         assert_eq!(v[1].stats.tx_bytes, Some(5));
+    }
+
+    #[test]
+    fn arp_table() {
+        let t = "IP address       HW type     Flags       HW address            Mask     Device\n\
+192.168.1.5      0x1         0x2         AA:BB:CC:00:00:01     *        br-lan\n\
+192.168.1.6      0x1         0x0         00:00:00:00:00:00     *        br-lan\n\
+192.168.1.7      0x1         0x0         aa:bb:cc:00:00:03     *        br-lan\n";
+        let m = parse_arp(t);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["aa:bb:cc:00:00:01"], ["192.168.1.5"]);
+    }
+
+    #[test]
+    fn ip_neigh() {
+        let t = "fe80::1234 dev br-lan lladdr AA:BB:CC:00:00:01 STALE\n\
+2001:db8::5 dev br-lan lladdr aa:bb:cc:00:00:01 REACHABLE\n\
+192.168.1.5 dev br-lan lladdr aa:bb:cc:00:00:01 REACHABLE\n\
+192.168.1.9 dev br-lan  FAILED\n\
+192.168.1.7 dev br-lan lladdr aa:bb:cc:00:00:03 router STALE\n\
+192.168.1.8 dev br-lan lladdr aa:bb:cc:00:00:04 FAILED\n";
+        let m = parse_neigh(t);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["aa:bb:cc:00:00:01"], ["192.168.1.5", "2001:db8::5", "fe80::1234"]);
+        assert_eq!(m["aa:bb:cc:00:00:03"], ["192.168.1.7"]);
     }
 
     #[test]

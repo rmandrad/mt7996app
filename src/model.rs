@@ -61,6 +61,10 @@ pub struct Link {
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct Station {
     pub mac: String,
+    /// Addresses of this client from the kernel's neighbour table (IPv4 first, link-local IPv6
+    /// last); empty when the host has never talked to it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
     pub iface: String,
     pub phy: String,
     pub mlo: bool,

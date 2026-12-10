@@ -228,12 +228,19 @@ function linkCard(s, l) {
     </div></div>`;
 }
 
+// the row shows the IPv4 plus one global IPv6; the detail line below lists every address
+function staIps(s) {
+  const ips = (s.ips || []).filter(a => !/^fe80:/i.test(a));
+  const shown = [ips.find(a => !a.includes(":")), ips.find(a => a.includes(":"))].filter(Boolean);
+  return shown.length ? ` <span class="muted" title="${esc((s.ips || []).join("\n"))}">${shown.map(esc).join(" · ")}</span>` : "";
+}
+
 function renderStas(st) {
   let h = `<tr><th>Station</th><th>Iface</th><th class="num">Signal</th><th class="num">SNR</th><th class="num">TX Mb/s</th>
     <th class="num">RX Mb/s</th><th class="num">Retry %</th><th>TX rate</th><th>Links</th></tr>`;
   for (const s of st.stations) {
     const exp = open.has(s.mac);
-    h += `<tr class="sta" data-mac="${esc(s.mac)}"><td>${exp ? "▾" : "▸"} ${esc(s.mac)}
+    h += `<tr class="sta" data-mac="${esc(s.mac)}"><td>${exp ? "▾" : "▸"} ${esc(s.mac)}${staIps(s)}
       ${s.mlo ? '<span class="pill mlo">MLO</span>' : ""}</td><td>${esc(s.iface)}</td>
       <td class="num ${sigCls(s.signal)}">${fmt(s.signal, 0)}</td><td class="num">${fmt(s.snr, 0)}</td>
       <td class="num">${fmt(s.mbps_tx, 1)}</td><td class="num">${fmt(s.mbps_rx, 1)}</td>
@@ -241,7 +248,7 @@ function renderStas(st) {
       <td>${s.links.map(l => `<span class="band ${bandCls(l.band)}">${esc(l.band || l.id)}</span>`).join(" ") || "–"}</td></tr>`;
     if (exp) {
       h += `<tr class="detail"><td colspan="9">
-        <div class="muted">connected ${fmt(s.connected_s, 0, " s")} · inactive ${fmt(s.inactive_ms, 0, " ms")}
+        <div class="muted">${(s.ips || []).length ? "addresses " + (s.ips || []).map(esc).join(", ") + " · " : ""}connected ${fmt(s.connected_s, 0, " s")} · inactive ${fmt(s.inactive_ms, 0, " ms")}
           · chains ${esc((s.chains || []).join(", ") || "–")}${s.airtime_weight ? " · airtime weight " + s.airtime_weight : ""} · ${s.authorized ? "authorized" : ""}</div>
         ${s.links.length ? `<div class="links" style="margin-top:8px">${s.links.map(l => linkCard(s, l)).join("")}</div>` : ""}
         <div data-stav="${esc(s.mac)}"></div></td></tr>`;

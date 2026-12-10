@@ -247,6 +247,18 @@ impl Source for RealSource {
             }
         }
 
+        // client addresses from the kernel neighbour table (only known when this host talks to the
+        // client); `ip neigh` has IPv4 and IPv6, /proc/net/arp is the IPv4-only fallback
+        let neigh = match crate::util::run_strs("ip", &["neigh", "show"], self.timeout) {
+            Ok(t) => Some(iwparse::parse_neigh(&t)),
+            Err(_) => std::fs::read_to_string("/proc/net/arp").ok().map(|t| iwparse::parse_arp(&t)),
+        };
+        if let Some(neigh) = neigh {
+            for s in &mut raw.stations {
+                s.ips = neigh.get(&s.mac).cloned().unwrap_or_default();
+            }
+        }
+
         // scan cache (neighbour BSSes) for the planner: cheap, but not every second. Read it at
         // once after a control scan: the kernel forgets results after ~30 s.
         let forced = crate::control::SCAN_FRESH.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -400,7 +412,7 @@ impl Source for DemoSource {
 
         // MLO phone: the 6 GHz link carries most traffic, 2.4 GHz is nearly idle.
         let mac = "a4:83:e7:10:20:30";
-        let mut sta = Station { mac: mac.into(), iface: "wlan0".into(), phy: "phy0".into(), mlo: true, ..Default::default() };
+        let mut sta = Station { mac: mac.into(), ips: vec!["192.168.1.23".into(), "2001:db8::a483:e7ff:fe10:2030".into()], iface: "wlan0".into(), phy: "phy0".into(), mlo: true, ..Default::default() };
         let rates = [(286.7, 11, 20, "be"), (1201.0, 11, 80, "be"), (2882.0, 13, 160, "be")];
         for (lid, (sig, mbps, rt)) in [(-58, 4.0, 12.0), (-52, 180.0, 6.0), (-49, 620.0, 9.0)].into_iter().enumerate() {
             let mut st = self.link_stats(mac, lid as u32, sig, mbps, rt);
@@ -456,12 +468,15 @@ impl Source for DemoSource {
                 ..Default::default()
             }
         };
-        let laptop = single(self, "3c:22:fb:aa:bb:cc", 1, -61, 320.0, 18.0, Self::rate(864.7, 9, 80, "0", "ax"), 500_000.0);
+        let mut laptop = single(self, "3c:22:fb:aa:bb:cc", 1, -61, 320.0, 18.0, Self::rate(864.7, 9, 80, "0", "ax"), 500_000.0);
         let mut iot_rate = Self::rate(72.2, 7, 20, "short", "n");
         iot_rate.nss = Some(1);
-        let iot = single(self, "b8:27:eb:01:02:03", 0, -72, 1.5, 30.0, iot_rate, 1_100_000.0);
+        let mut iot = single(self, "b8:27:eb:01:02:03", 0, -72, 1.5, 30.0, iot_rate, 1_100_000.0);
         // a Wi-Fi 6 phone sitting on the congested 2.4 GHz link: the steering candidate
-        let phone = single(self, "d0:81:7a:55:66:77", 0, -62, 8.0, 10.0, Self::rate(172.0, 11, 20, "0", "ax"), 200_000.0);
+        let mut phone = single(self, "d0:81:7a:55:66:77", 0, -62, 8.0, 10.0, Self::rate(172.0, 11, 20, "0", "ax"), 200_000.0);
+        laptop.ips = vec!["192.168.1.31".into()];
+        iot.ips = vec!["192.168.1.52".into()];
+        phone.ips = vec!["192.168.1.47".into()];
 
         let mut survey = vec![];
         for (f, base, noise) in [(2437u32, 68, -92), (5180, 17, -95), (5975, 5, -97)] {
