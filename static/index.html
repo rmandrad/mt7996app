@@ -774,7 +774,7 @@ function ChartView(host, id, ranges, defRange, opts = {}) {
       <div class="pt"><b>Upload</b> <span class="muted">clients → AP</span></div>
       <canvas data-r="up" class="chart" tabindex="0" role="img" aria-label="Upload throughput over time, stacked"></canvas>
       <div class="legend" data-r="legend"></div>
-      <div data-r="lanes" hidden><div class="pt"><b>Connected</b> <span class="muted">a bar where the station was associated; hover for its sessions</span></div>
+      <div data-r="lanes" hidden><div class="pt"><b>Connected</b> <span class="muted">when each station was associated with the AP: coloured where connected, grey where it was away, hatched where nothing was recorded</span></div>
         <canvas data-r="lanecv" class="chart" tabindex="0" role="img" aria-label="When each station was connected"></canvas>
         <div class="muted" data-r="lanemore" style="font-size:11px"></div></div>
       <div class="scroll" data-r="stats"></div>
@@ -931,43 +931,73 @@ function ChartView(host, id, ranges, defRange, opts = {}) {
     if (box.hidden || lane.hover >= 0) return;
     const T = tier(), g = tm.g, slot = T ? TIER[T].secs : pollSec, gap = T ? slot * 1.5 : pollSec * 3.5;
     lane.g = g; lane.up = tm.up;
+    const long = g.t1 - g.t0 > 129600, when = t => (long ? dayOf(t) + " " : "") + clock(t, false);
     lane.lanes = tm.all.slice(0, MAX_LANES).map(d => {
       const pts = points("sta:" + d.mac + ":tx", T).filter(p => p[0] >= g.t0 && p[0] < g.t1);
-      let sessions = pts.length ? 1 : 0;
-      for (let k = 1; k < pts.length; k++) if (pts[k][0] - pts[k - 1][0] > gap) sessions++;
+      const pres = d.tx.map((v, i) => !Number.isNaN(v) || !Number.isNaN(d.rx[i])), inf = staInfo(d.mac), up = tm.up;
+      // A session ends only where the station was recorded as away: a stretch with nothing recorded
+      // (the monitor not running) does not split it.
+      let sessions = 0, start = -1, away = true, lastP = -1;
+      for (let i = 0; i < g.n; i++) {
+        if (pres[i]) { if (away) { sessions++; start = i; } away = false; lastP = i; }
+        else if (up[i]) away = true;
+      }
+      const firstUp = up.indexOf(true), lastUp = up.lastIndexOf(true), online = pts.length * slot;
+      const recorded = up.filter(Boolean).length * g.colSec, colT = i => g.t0 + i * g.colSec;
+      const ip = inf.ip4 || inf.ips.find(a => !/^fe80:/i.test(a)) || "";
+      const now = lastP >= 0 && lastP === lastUp && inf.live;
+      const facts = [`connected ${fmtSpan(online)}` + (recorded ? ` (${Math.min(100, Math.round(online / recorded * 100))} % of recorded time)` : ""),
+        sessions === 1 ? "1 session" : sessions + " sessions",
+        now ? (start === firstUp ? "connected throughout" : "connected now, since " + when(colT(start)))
+          : lastP >= 0 ? "last seen " + when(Math.min(colT(lastP + 1), pts.length ? pts[pts.length - 1][0] : Infinity)) : ""].filter(Boolean);
       return {mac: d.mac, label: d.label, color: slotOf.has(d.id) ? "--s" + (slotOf.get(d.id) + 1) : "--other",
-        pres: d.tx.map((v, i) => !Number.isNaN(v) || !Number.isNaN(d.rx[i])), sessions, online: pts.length * slot};
+        name: inf.name, ip, rand: inf.rand, pres, sessions, online, facts: facts.join(" · ")};
     });
     R("lanemore").textContent = tm.all.length > MAX_LANES ? `+ ${tm.all.length - MAX_LANES} more stations with less traffic, not shown` : "";
     drawLanes(lane);
   }
   function drawLanes(o) {
-    const cv = o.cv, dpr = devicePixelRatio || 1, LH = 16, MT = 4, MB = 20, n = o.lanes.length, H = MT + MB + n * LH;
+    // Each lane: who the station is and what the bar says, in words, on a line above the bar.
+    const cv = o.cv, dpr = devicePixelRatio || 1, LH = 34, TH = 15, MT = 4, MB = 20, n = o.lanes.length, H = MT + MB + n * LH;
     cv.style.height = H + "px";
     const W = cv.clientWidth;
     if (!W) return;
     cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
     const c = cv.getContext("2d"); c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const ML = 58, MR = 6, pw = W - ML - MR, ph = n * LH, cw = pw / o.g.n, line = cssv("--line"), muted = cssv("--muted");
+    const ML = 58, MR = 6, pw = W - ML - MR, ph = n * LH, cw = pw / o.g.n, line = cssv("--line"), muted = cssv("--muted"), fg = cssv("--fg");
     o.lay = {ML, MT, pw, ph, cw, LH};
-    c.font = "11px system-ui, sans-serif"; c.lineWidth = 1;
-    hatchGaps(c, o.up, ML, MT, cw, ph, line, muted);
+    c.lineWidth = 1;
     o.lanes.forEach((l, j) => {
-      const y = MT + j * LH;
-      if (j === o.hlane) { c.globalAlpha = .08; c.fillStyle = cssv("--fg"); c.fillRect(0, y, W, LH); c.globalAlpha = 1; }
-      c.strokeStyle = line; c.beginPath(); c.moveTo(ML, y + LH - .5); c.lineTo(W - MR, y + LH - .5); c.stroke();
+      const y = MT + j * LH, by = y + TH + 2, bh = LH - TH - 7;
+      if (j === o.hlane) { c.globalAlpha = .08; c.fillStyle = fg; c.fillRect(0, y, W, LH); c.globalAlpha = 1; }
+      c.strokeStyle = line; c.beginPath(); c.moveTo(0, y + LH - .5); c.lineTo(W - MR, y + LH - .5); c.stroke();
+      // the label line: swatch, name, address and MAC; the facts right-aligned
+      c.textBaseline = "middle"; c.textAlign = "left";
+      let x = ML; const ty = y + TH / 2 + 1;
+      c.fillStyle = cssv(l.color); c.fillRect(x, ty - 4, 8, 8); x += 13;
+      const part = (txt, font, color) => { if (!txt) return; c.font = font; c.fillStyle = color; c.fillText(txt, x, ty); x += c.measureText(txt).width + 8; };
+      part(l.name, "600 12px system-ui, sans-serif", fg);
+      part(l.ip, "12px system-ui, sans-serif", l.name ? muted : fg);
+      part(l.mac + (l.rand ? " (random MAC)" : ""), "11px ui-monospace, monospace", muted);
+      c.font = "11px system-ui, sans-serif"; c.fillStyle = muted; c.textAlign = "right";
+      const room = W - MR - x - 4;
+      if (room > 40) c.fillText(fitText(c, l.facts, room), W - MR, ty);
+      // the bar: hatched where nothing was recorded, coloured where the station was associated
+      hatchGaps(c, o.up, ML, by, cw, bh, line, "transparent");
+      c.globalAlpha = .15; c.fillStyle = muted;
+      o.up.forEach((u, i) => { if (u) c.fillRect(ML + i * cw, by, cw, bh); });
+      c.globalAlpha = 1;
       c.fillStyle = cssv(l.color);
       for (let i = 0; i < o.g.n;) {
         if (!l.pres[i]) { i++; continue; }
         let k = i;
         while (k < o.g.n && l.pres[k]) k++;
-        c.fillRect(ML + i * cw, y + 3, Math.max(1.5, (k - i) * cw - (cw >= 4 ? 1 : 0)), LH - 7);
+        c.fillRect(ML + i * cw, by, Math.max(1.5, (k - i) * cw - (cw >= 4 ? 1 : 0)), bh);
         i = k;
       }
-      c.fillStyle = muted; c.textAlign = "right"; c.textBaseline = "middle";
-      c.fillText(l.label === l.mac ? "…" + l.mac.slice(-8) : fitText(c, l.label, ML - 10), ML - 6, y + LH / 2);
     });
-    if (o.hover >= 0) { c.globalAlpha = .12; c.fillStyle = cssv("--fg"); c.fillRect(ML + o.hover * cw, MT, cw, ph); c.globalAlpha = 1; }
+    c.font = "11px system-ui, sans-serif";
+    if (o.hover >= 0) { c.globalAlpha = .12; c.fillStyle = fg; c.fillRect(ML + o.hover * cw, MT, cw, ph); c.globalAlpha = 1; }
     drawXLabels(c, o.g, ML, pw, MT + ph + 5, W, MR);
   }
   attach(lane, (i, x, y) => {

@@ -147,8 +147,10 @@ Both tabs share the chart controls and behaviour:
   **Averages / + Peaks**: a bar is the average of its column; with *+ Peaks* a tick marks the busiest single sample
   inside it (a 2 s burst stays visible in the 1 year view).
   Below the charts: volume, average, 95th percentile and peak for the shown period, and a per-series table.
-- **By station** adds a **Connected** row per station (a bar wherever it was associated; hover for its sessions and
-  connected time in the period) and a **Link quality** card with the SNR (average, and the worst sample on hover) and
+- **By station** adds a **Connected** row per station: its name, IP and MAC in full, then a bar wherever it was
+  associated (grey where it was away, hatched where nothing was recorded) with its connected time, sessions and
+  since when it is connected or when it was last seen. A stretch the monitor did not record does not split a
+  session. Then a **Link quality** card with the SNR (average, and the worst sample on hover) and
   the TX retry ratio of the stations in the chart.
 - **Channel load** (the radio boxes on Live; its own section on History): airtime busy per link, split into this
   radio's TX (beacons included), its RX and other busy. RX counts every frame the radio decodes, so it includes
