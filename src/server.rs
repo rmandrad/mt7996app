@@ -4,6 +4,7 @@
 //!   GET  /               dashboard
 //!   GET  /api/state      latest sample (radios, stations, hw, plan, advice)
 //!   GET  /api/history    time series; `?tier=1m|10m|1h` the long tiers (24 h / 30 d / 1 y of averages)
+//!   GET  /api/history/meta  station details and notable events kept with the history
 //!   GET  /api/events     event log, `?since=ID` for incremental reads
 //!   POST /api/control    JSON action, header `X-Token: <token>`
 use crate::collector::Collector;
@@ -103,10 +104,11 @@ pub fn serve(col: Arc<Collector>, log: Arc<crate::events::EventLog>, bind: &str,
                         None => respond(req, 400, b"unknown tier (use 1m, 10m or 1h)\n".to_vec(), "text/plain"),
                     }
                 }
+                (tiny_http::Method::Get, "/api/history/meta") => respond(req, 200, col.meta_json().into_bytes(), "application/json"),
                 (tiny_http::Method::Get, "/api/events") => {
                     respond(req, 200, log.json(query_u64(&url, "since")).into_bytes(), "application/json")
                 }
-                (_, "/" | "/index.html" | "/api/state" | "/api/history" | "/api/events" | "/api/control") => {
+                (_, "/" | "/index.html" | "/api/state" | "/api/history" | "/api/history/meta" | "/api/events" | "/api/control") => {
                     respond(req, 405, b"method not allowed\n".to_vec(), "text/plain")
                 }
                 _ => respond(req, 404, b"not found\n".to_vec(), "text/plain"),

@@ -65,6 +65,9 @@ pub struct Station {
     /// last); empty when the host has never talked to it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ips: Vec<String>,
+    /// Host name the client gave the DHCP server (dnsmasq leases), if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub iface: String,
     pub phy: String,
     pub mlo: bool,

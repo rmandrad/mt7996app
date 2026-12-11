@@ -352,9 +352,32 @@ pub fn parse_neigh(text: &str) -> HashMap<String, Vec<String>> {
     m
 }
 
+/// dnsmasq lease file (`expiry mac ip hostname client-id` per line) -> host name per MAC.
+/// A `*` host name means the client sent none.
+pub fn parse_leases(text: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for line in text.lines() {
+        let c: Vec<&str> = line.split_whitespace().collect();
+        let (Some(mac), Some(host)) = (c.get(1), c.get(3)) else { continue };
+        if !crate::util::is_mac(mac) || *host == "*" || host.is_empty() {
+            continue;
+        }
+        let host: String = host.chars().filter(|ch| !ch.is_control()).take(64).collect();
+        m.insert(mac.to_lowercase(), host);
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dnsmasq_leases() {
+        let m = parse_leases("1765400000 70:08:10:EC:5A:45 192.168.1.20 pixel-9 01:70:08:10:ec:5a:45\n1765400000 20:a5:cb:74:a7:27 192.168.1.21 * *\ngarbage\n");
+        assert_eq!(m.get("70:08:10:ec:5a:45").map(String::as_str), Some("pixel-9"));
+        assert_eq!(m.len(), 1);
+    }
 
     const IW_DEV: &str = "phy#0\n\tInterface wlan0\n\t\tifindex 5\n\t\twdev 0x1\n\t\taddr 02:00:00:00:00:00\n\t\tssid lab\n\t\ttype AP\n\t\tchannel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz\n\t\ttxpower 23.00 dBm\nphy#1\n\tInterface mld0\n\t\ttype AP\n\t\tssid mlo\n\t\tlink 0 addr 02:00:00:00:00:01\n\t\t\tchannel 6 (2437 MHz), width: 40 MHz, center1: 2447 MHz\n\t\t\ttxpower 20.00 dBm\n\t\tlink 1\n\t\t\taddr 02:00:00:00:00:02\n\t\t\tchannel 5 (5975 MHz), width: 160 MHz, center1: 6025 MHz\n";
 

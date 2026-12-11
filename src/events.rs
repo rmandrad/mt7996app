@@ -6,6 +6,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CAP: usize = 500;
+/// Events worth marking on the long-term charts (kept apart from the busy live log, and saved
+/// with the history): at most this many, for at most a year.
+const NOTABLE_CAP: usize = 2000;
+const NOTABLE_SECS: f64 = 365.0 * 86400.0;
+const LEVELS: [&str; 3] = ["info", "warn", "error"];
+const KINDS: [&str; 8] = ["channel", "station", "link", "dfs", "firmware", "kernel", "control", "system"];
+
+/// Channel / DFS / firmware changes, control actions and daemon starts: what explains a change in the history.
+fn notable(kind: &str, msg: &str) -> bool {
+    matches!(kind, "channel" | "dfs" | "firmware" | "control") || (kind == "system" && msg.starts_with("monitoring started"))
+}
+
+fn intern(s: &str, of: &[&'static str], def: &'static str) -> &'static str {
+    of.iter().copied().find(|x| *x == s).unwrap_or(def)
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Event {
@@ -21,7 +36,18 @@ pub struct Event {
 #[derive(Default)]
 struct Inner {
     q: VecDeque<Event>,
+    notable: VecDeque<Event>,
     next: u64,
+}
+
+impl Inner {
+    fn keep_notable(&mut self, e: Event) {
+        let horizon = e.ts - NOTABLE_SECS;
+        while self.notable.len() >= NOTABLE_CAP || self.notable.front().is_some_and(|x| x.ts < horizon) {
+            self.notable.pop_front();
+        }
+        self.notable.push_back(e);
+    }
 }
 
 #[derive(Default)]
@@ -45,7 +71,30 @@ impl EventLog {
         if g.q.len() >= CAP {
             g.q.pop_front();
         }
-        g.q.push_back(Event { id, ts: now(), level, kind, msg: msg.into() });
+        let e = Event { id, ts: now(), level, kind, msg: msg.into() };
+        if notable(kind, &e.msg) {
+            g.keep_notable(e.clone());
+        }
+        g.q.push_back(e);
+    }
+
+    /// The long-lived events, oldest first (see `notable`).
+    pub fn notable(&self) -> Vec<Event> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).notable.iter().cloned().collect()
+    }
+
+    /// Put saved notable events (ts, level, kind, msg) back, before the ones of this run.
+    pub fn restore_notable(&self, saved: Vec<(f64, String, String, String)>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mine: Vec<Event> = g.notable.drain(..).collect();
+        let first = mine.first().map_or(f64::INFINITY, |e| e.ts);
+        for (ts, level, kind, msg) in saved.into_iter().filter(|s| s.0 < first) {
+            let e = Event { id: 0, ts, level: intern(&level, &LEVELS, "info"), kind: intern(&kind, &KINDS, "system"), msg };
+            g.keep_notable(e);
+        }
+        for e in mine {
+            g.keep_notable(e);
+        }
     }
 
     /// JSON array of events with id > `since`, oldest first.
@@ -151,5 +200,30 @@ mod tests {
         assert_eq!(all[0].msg, "e10");
         let v: Vec<serde_json::Value> = serde_json::from_str(&l.json((CAP + 8) as u64)).unwrap();
         assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn notable_events_survive_the_live_ring_and_restore() {
+        let l = EventLog::new();
+        l.push("info", "system", "monitoring started: 3 radio(s), 1 station(s)");
+        l.push("warn", "channel", "wlan0 link 2: channel 37 (320 MHz) -> 53 (320 MHz)");
+        for i in 0..(CAP + 10) {
+            l.push("info", "station", format!("s{i}"));
+        }
+        let n = l.notable();
+        assert_eq!(n.len(), 2);
+        assert!(l.all().iter().all(|e| e.kind == "station"));
+        // a restart: saved events go before this run's, unknown kinds fall back to "system"
+        let m = EventLog::new();
+        m.push("info", "system", "monitoring started: again");
+        let t = now();
+        m.restore_notable(vec![
+            (t - 400.0 * 86400.0, "info".into(), "dfs".into(), "older than a year: dropped".into()),
+            (t - 20.0, "warn".into(), "dfs".into(), "radar".into()),
+            (t - 10.0, "info".into(), "bogus".into(), "x".into()),
+        ]);
+        let n = m.notable();
+        assert_eq!(n.iter().map(|e| e.kind).collect::<Vec<_>>(), ["dfs", "system", "system"]);
+        assert!(n[2].msg.contains("again"));
     }
 }

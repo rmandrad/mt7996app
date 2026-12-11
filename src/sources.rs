@@ -258,6 +258,15 @@ impl Source for RealSource {
                 s.ips = neigh.get(&s.mac).cloned().unwrap_or_default();
             }
         }
+        // host names from dnsmasq's lease file (OpenWrt keeps it in /tmp), when this host runs the DHCP server
+        let leases = ["/tmp/dhcp.leases", "/var/lib/misc/dnsmasq.leases", "/var/lib/dnsmasq/dnsmasq.leases"]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
+            .map(|t| iwparse::parse_leases(&t))
+            .unwrap_or_default();
+        for s in &mut raw.stations {
+            s.name = leases.get(&s.mac).cloned();
+        }
 
         // scan cache (neighbour BSSes) for the planner: cheap, but not every second. Read it at
         // once after a control scan: the kernel forgets results after ~30 s.
@@ -477,6 +486,9 @@ impl Source for DemoSource {
         laptop.ips = vec!["192.168.1.31".into()];
         iot.ips = vec!["192.168.1.52".into()];
         phone.ips = vec!["192.168.1.47".into()];
+        sta.name = Some("pixel-phone".into());
+        laptop.name = Some("work-laptop".into());
+        iot.name = Some("garden-camera".into());
 
         let mut survey = vec![];
         for (f, base, noise) in [(2437u32, 68, -92), (5180, 17, -95), (5975, 5, -97)] {

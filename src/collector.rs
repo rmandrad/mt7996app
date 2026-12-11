@@ -15,7 +15,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HISTORY_LEN: usize = 300; // samples per series
 /// Long-term tiers: (name, seconds per point, points kept). 1 min for 24 h, 10 min for 30 d, 1 h for a year.
 pub const TIERS: [(&str, f64, usize); 3] = [("1m", 60.0, 24 * 60), ("10m", 600.0, 30 * 24 * 6), ("1h", 3600.0, 365 * 24)];
-const SNAPSHOT_VERSION: u32 = 1;
+/// 2: runs instead of null-padded arrays, plus the extreme of each slot, notable events and station details.
+const SNAPSHOT_VERSION: u32 = 2;
+/// Station details are dropped this long after the station was last seen (if no series refers to it any more).
+const META_SECS: f64 = 365.0 * 86400.0;
 const STALE_SECS: f64 = 600.0; // drop series/counters that stopped updating
 const PLAN_EVERY_SECS: f64 = 10.0;
 
@@ -50,8 +53,9 @@ fn derive(s: &mut Stats, prev: Option<Ctr>, dt: f64) {
     s.retry_pct = None;
     let Some(p) = prev.filter(|_| dt > 0.0) else { return };
     let c = Ctr::of(s);
-    s.mbps_tx = delta(c.tx_bytes, p.tx_bytes).map(|d| round(d as f64 * 8.0 / dt / 1e6, 2));
-    s.mbps_rx = delta(c.rx_bytes, p.rx_bytes).map(|d| round(d as f64 * 8.0 / dt / 1e6, 2));
+    // 1 kb/s resolution: an idle IoT client still shows up instead of rounding to 0
+    s.mbps_tx = delta(c.tx_bytes, p.tx_bytes).map(|d| round(d as f64 * 8.0 / dt / 1e6, 3));
+    s.mbps_rx = delta(c.rx_bytes, p.rx_bytes).map(|d| round(d as f64 * 8.0 / dt / 1e6, 3));
     if let (Some(r), Some(k)) = (delta(c.tx_retries, p.tx_retries), delta(c.tx_pkts, p.tx_pkts)) {
         s.retry_pct = Some(if r + k == 0 { 0.0 } else { round((100.0 * r as f64 / (r + k) as f64).min(100.0), 1) });
     }
@@ -72,21 +76,57 @@ struct View {
     started: bool,
 }
 
-/// Running average of the bucket currently being sampled for one long-tier series.
+/// Running average (and extreme) of the bucket currently being sampled for one long-tier series.
 #[derive(Default, Clone, Copy)]
 struct Bucket {
     idx: i64,
     sum: f64,
     n: u32,
+    /// max of the samples, or min for series where low is bad (`low_is_worse`)
+    ext: Option<f64>,
 }
 
-type Series = BTreeMap<String, VecDeque<(f64, f64)>>;
+/// A closed long-tier slot: (slot centre, mean of the samples, extreme sample).
+type Pt = (f64, f64, f64);
+type TierSeries = BTreeMap<String, VecDeque<Pt>>;
 
-/// One `Series` map and one set of open buckets per entry of `TIERS`.
+/// One series map and one set of open buckets per entry of `TIERS`.
 #[derive(Default)]
 struct Tiers {
-    series: [Series; 3],
+    series: [TierSeries; 3],
     open: [HashMap<String, Bucket>; 3],
+}
+
+/// For signal and SNR the interesting extreme of a slot is the worst (lowest) sample, for rates,
+/// airtime and retries the highest.
+fn low_is_worse(key: &str) -> bool {
+    key.ends_with(":snr") || key.ends_with(":sig")
+}
+
+/// Decimal places kept per series: Mb/s to 1 kb/s, percentages and dB to what they mean.
+fn places(key: &str) -> i32 {
+    if key.starts_with("chan:") {
+        2
+    } else if key.ends_with(":snr") || key.ends_with(":sig") || key.ends_with(":retry") {
+        1
+    } else {
+        3
+    }
+}
+
+/// What the history remembers about a station, for labels after it has left.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct StaMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub mlo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bands: Vec<String>,
+    pub first: f64,
+    pub last: f64,
 }
 
 #[derive(Default)]
@@ -95,6 +135,7 @@ struct Inner {
     history: BTreeMap<String, VecDeque<(f64, f64)>>,
     /// Averages of the series the traffic charts need, per tier; outlives the stations.
     long: Tiers,
+    sta_meta: BTreeMap<String, StaMeta>,
     last_seen: HashMap<String, f64>,
     prev: HashMap<String, (f64, Ctr)>,
     prev_survey: HashMap<String, SurveyChan>,
@@ -165,53 +206,64 @@ impl Collector {
         Some(r.unwrap_or_else(|_| "{}".into()))
     }
 
-    /// Everything in the long tiers (closed points and the open buckets) as a JSON document.
+    /// Station details and the notable events (channel / DFS / control / restarts) for the history charts.
+    pub fn meta_json(&self) -> String {
+        let stations = {
+            let inner = lock(&self.inner);
+            kept_meta(&inner)
+        };
+        let events = self.log.notable();
+        serde_json::json!({"stations": stations, "events": events}).to_string()
+    }
+
+    /// Everything in the long tiers (closed points and the open buckets), the station details and
+    /// the notable events as a JSON document.
     pub fn snapshot(&self) -> String {
         let inner = lock(&self.inner);
         let tiers = TIERS.iter().enumerate().map(|(n, &(name, secs, _))| {
-            let series = inner.long.series[n].iter().map(|(k, pts)| {
-                let idx = |t: f64| (t / secs).floor() as i64;
-                let start = pts.front().map_or(0, |p| idx(p.0));
-                let mut v: Vec<Option<f64>> = vec![];
-                for &(t, x) in pts {
-                    v.resize((idx(t) - start) as usize, None); // an outage is a run of nulls
-                    v.push(Some(x));
-                }
-                (k.clone(), snap::Dense { start, v })
-            });
-            let open = inner.long.open[n].iter().filter(|(_, b)| b.n > 0).map(|(k, b)| (k.clone(), (b.idx, round(b.sum, 3), b.n)));
+            let series = inner.long.series[n].iter().map(|(k, pts)| (k.clone(), snap::runs(pts, secs)));
+            let open = inner.long.open[n].iter().filter(|(_, b)| b.n > 0).map(|(k, b)| (k.clone(), (b.idx, round(b.sum, 3), b.n, b.ext)));
             snap::Tier { name: name.into(), secs, series: series.collect(), open: open.collect() }
         });
-        let f = snap::File { version: SNAPSHOT_VERSION, saved: now_ts(), tiers: tiers.collect() };
+        let events = self.log.notable().into_iter().map(|e| (round(e.ts, 1), e.level.to_string(), e.kind.to_string(), e.msg)).collect();
+        let f = snap::File { version: SNAPSHOT_VERSION, saved: now_ts(), tiers: tiers.collect(), events, stations: kept_meta(&inner) };
         serde_json::to_string(&f).unwrap_or_default()
     }
 
-    /// Load a `snapshot()`; returns the number of series restored. Call before the first poll.
+    /// Load a `snapshot()` (this version or 1); returns the number of series restored. Call before the first poll.
     pub fn restore(&self, json: &str) -> Result<usize, String> {
-        let f: snap::File = serde_json::from_str(json).map_err(|e| format!("bad history file: {e}"))?;
-        if f.version != SNAPSHOT_VERSION {
-            return Err(format!("history file version {} not supported", f.version));
-        }
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("bad history file: {e}"))?;
+        let bad = |e: serde_json::Error| format!("bad history file: {e}");
+        let (tiers, events, stations) = match v.get("version").and_then(|x| x.as_u64()) {
+            Some(1) => (snap::from_v1(serde_json::from_value(v).map_err(bad)?), vec![], BTreeMap::new()),
+            Some(2) => {
+                let f: snap::File = serde_json::from_value(v).map_err(bad)?;
+                (f.tiers, f.events, f.stations)
+            }
+            other => return Err(format!("history file version {} not supported", other.map_or("?".into(), |x| x.to_string()))),
+        };
         let now = now_ts();
         let mut inner = lock(&self.inner);
         let mut n_series = 0;
-        for t in f.tiers {
+        for t in tiers {
             let Some(n) = TIERS.iter().position(|x| x.0 == t.name && x.1 == t.secs) else { continue };
             let (_, secs, len) = TIERS[n];
-            for (k, d) in t.series {
-                let pts: VecDeque<(f64, f64)> = d.v.iter().enumerate()
-                    .filter_map(|(i, x)| x.map(|x| (round(((d.start + i as i64) as f64 + 0.5) * secs, 1), x)))
-                    .filter(|p| now - p.0 <= secs * len as f64)
-                    .collect();
+            for (k, runs) in t.series {
+                let pts: VecDeque<Pt> = snap::points(&runs, secs).into_iter().filter(|p| now - p.0 <= secs * len as f64).collect();
                 if !pts.is_empty() {
                     n_series += 1;
                     inner.long.series[n].insert(k, pts);
                 }
             }
-            for (k, (idx, sum, cnt)) in t.open {
-                inner.long.open[n].insert(k, Bucket { idx, sum, n: cnt });
+            for (k, (idx, sum, cnt, ext)) in t.open {
+                inner.long.open[n].insert(k, Bucket { idx, sum, n: cnt, ext });
             }
         }
+        for (mac, m) in stations {
+            inner.sta_meta.entry(mac).or_insert(m);
+        }
+        drop(inner);
+        self.log.restore_notable(events);
         Ok(n_series)
     }
 
@@ -275,10 +327,13 @@ impl Collector {
             let prev = inner.prev.get(&key).map(|p| (p.0, p.1));
             derive(&mut s.stats, prev.map(|p| p.1), prev.map_or(0.0, |p| now - p.0));
             inner.prev.insert(key, (now, Ctr::of(&s.stats)));
+            // retries only mean something while frames are sent: an idle client's 0 % would dilute the averages
+            let sent = prev.and_then(|p| delta(s.stats.tx_pkts, p.1.tx_pkts)).unwrap_or(0) > 0;
 
             let sid = format!("sta:{}", s.mac);
             push_long(inner, format!("{sid}:tx"), now, s.stats.mbps_tx);
             push_long(inner, format!("{sid}:rx"), now, s.stats.mbps_rx);
+            push_long(inner, format!("{sid}:retry"), now, s.stats.retry_pct.filter(|_| sent));
             push(inner, format!("{sid}:sig"), now, s.stats.signal.map(f64::from));
 
             for l in &mut s.links {
@@ -294,6 +349,7 @@ impl Collector {
                 push(inner, format!("{sid}:l{}:tx", l.id), now, l.stats.mbps_tx);
                 push(inner, format!("{sid}:l{}:sig", l.id), now, l.stats.signal.map(f64::from));
             }
+            remember(inner, s, &ifaces, now);
         }
 
         let mut radios = radios(inner, &ifaces, &survey, now);
@@ -315,7 +371,7 @@ impl Collector {
             } else {
                 s.links.iter().filter_map(|l| l.stats.snr).max()
             };
-            push(inner, format!("sta:{}:snr", s.mac), now, s.stats.snr.map(f64::from));
+            push_long(inner, format!("sta:{}:snr", s.mac), now, s.stats.snr.map(f64::from));
         }
 
         let mut counts: HashMap<(String, Option<u32>), usize> = HashMap::new();
@@ -486,23 +542,34 @@ fn push(inner: &mut Inner, key: String, ts: f64, val: Option<f64>) {
     inner.last_seen.insert(key, ts);
 }
 
+/// Drop the points of a tier series that are older than the tier keeps (by age, not count: a
+/// series with gaps would otherwise reach further back than its window).
+fn trim(h: &mut VecDeque<Pt>, tier: usize, now: f64) {
+    let (_, secs, len) = TIERS[tier];
+    while h.front().is_some_and(|p| now - p.0 > secs * len as f64) || h.len() > len {
+        h.pop_front();
+    }
+}
+
 /// Close a bucket into its tier's series.
-fn close_bucket(series: &mut Series, key: &str, b: &Bucket, tier: usize) {
+fn close_bucket(series: &mut TierSeries, key: &str, b: &Bucket, tier: usize) {
     if b.n == 0 {
         return;
     }
-    let (_, secs, len) = TIERS[tier];
+    let secs = TIERS[tier].1;
+    let p = places(key);
+    let mean = round(b.sum / b.n as f64, p);
+    let t = round((b.idx as f64 + 0.5) * secs, 1);
     let h = series.entry(key.to_string()).or_default();
-    if h.len() >= len {
-        h.pop_front();
-    }
-    h.push_back((round((b.idx as f64 + 0.5) * secs, 1), round(b.sum / b.n as f64, 2)));
+    h.push_back((t, mean, b.ext.map_or(mean, |x| round(x, p))));
+    trim(h, tier, t);
 }
 
-/// Like `push`, but also feeds the long tiers (each point is the mean of its time slot).
+/// Like `push`, but also feeds the long tiers (each point is the mean of its time slot plus its extreme sample).
 fn push_long(inner: &mut Inner, key: String, ts: f64, val: Option<f64>) {
     let Some(v) = val else { return };
     push(inner, key.clone(), ts, val);
+    let low = low_is_worse(&key);
     let Tiers { series, open } = &mut inner.long;
     for (n, &(_, secs, _)) in TIERS.iter().enumerate() {
         let idx = (ts / secs).floor() as i64;
@@ -513,7 +580,43 @@ fn push_long(inner: &mut Inner, key: String, ts: f64, val: Option<f64>) {
         }
         b.sum += v;
         b.n += 1;
+        b.ext = Some(match b.ext {
+            None => v,
+            Some(e) if low => e.min(v),
+            Some(e) => e.max(v),
+        });
     }
+}
+
+/// Keep what is known about a station (name, addresses, bands) for the history after it leaves.
+fn remember(inner: &mut Inner, s: &Station, ifaces: &[Iface], now: f64) {
+    let m = inner.sta_meta.entry(s.mac.clone()).or_insert_with(|| StaMeta { first: now, ..Default::default() });
+    m.last = now;
+    m.mlo = s.mlo;
+    if s.name.is_some() {
+        m.name = s.name.clone();
+    }
+    if !s.ips.is_empty() {
+        m.ips = s.ips.clone();
+    }
+    let mut bands: BTreeSet<&str> = s.links.iter().filter_map(|l| l.band).collect();
+    if s.links.is_empty() {
+        if let Some(i) = ifaces.iter().find(|i| i.name == s.iface && i.links.is_empty()) {
+            bands.extend(band_of(i.base.freq));
+        }
+    }
+    if !bands.is_empty() {
+        m.bands = bands.into_iter().map(String::from).collect();
+    }
+}
+
+/// Station details worth keeping: stations still in some tier, or seen within `META_SECS`.
+fn kept_meta(inner: &Inner) -> BTreeMap<String, StaMeta> {
+    let in_tiers = |mac: &str| {
+        let k = format!("sta:{mac}:tx");
+        inner.long.series.iter().any(|s| s.contains_key(&k))
+    };
+    inner.sta_meta.iter().filter(|(mac, m)| in_tiers(mac) || now_ts() - m.last < META_SECS).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 /// Total client throughput per band (`agg:<band>:tx|rx`, tx = AP to clients) from the per-link
@@ -546,9 +649,13 @@ fn aggregate(inner: &mut Inner, radios: &[Radio], stas: &[Station], now: f64) {
     if !known {
         return;
     }
+    // the total has its own series so that its peak (the busiest sample) is known, not just the sum of averages
+    let (all_tx, all_rx) = sum.values().fold((0.0, 0.0), |(a, b), v| (a + v[0], b + v[1]));
+    push_long(inner, "agg:all:tx".into(), now, Some(round(all_tx, 3)));
+    push_long(inner, "agg:all:rx".into(), now, Some(round(all_rx, 3)));
     for (b, [tx, rx]) in sum {
-        push_long(inner, format!("agg:{b}:tx"), now, Some(round(tx, 2)));
-        push_long(inner, format!("agg:{b}:rx"), now, Some(round(rx, 2)));
+        push_long(inner, format!("agg:{b}:tx"), now, Some(round(tx, 3)));
+        push_long(inner, format!("agg:{b}:rx"), now, Some(round(rx, 3)));
     }
 }
 
@@ -619,31 +726,36 @@ fn gc(inner: &mut Inner, now: f64) {
         }
     }
     inner.prev.retain(|_, (t, _)| now - *t <= STALE_SECS);
-    // a series goes once nothing is left inside its tier's window
-    for (n, &(_, secs, len)) in TIERS.iter().enumerate() {
-        inner.long.series[n].retain(|_, h| h.back().is_some_and(|(t, _)| now - t <= secs * len as f64));
+    // points age out of their tier; a series goes once nothing is left inside its tier's window
+    for n in 0..TIERS.len() {
+        inner.long.series[n].retain(|_, h| {
+            trim(h, n, now);
+            !h.is_empty()
+        });
     }
+    let series = &inner.long.series;
+    inner.sta_meta.retain(|mac, m| now - m.last < META_SECS || series.iter().any(|s| s.contains_key(&format!("sta:{mac}:tx"))));
 }
 
-/// On-disk format of the long tiers. Points are dense per series (start slot + values, `null`
-/// for a gap) because the slots are fixed, which keeps a year of data small.
+/// On-disk format of the long tiers. The slots are fixed, so a series is stored as runs of
+/// consecutive slots: `[first slot, [means], [extremes]]`. An extreme is `null` where it equals the
+/// mean, and the whole list is empty when they all do (idle stretches cost one number per slot).
+/// Version 1 stored one null-padded array per series (`{"start", "v"}`), which is still read.
 mod snap {
+    use super::{Pt, StaMeta};
     use serde::{Deserialize, Serialize};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
 
-    #[derive(Serialize, Deserialize)]
-    pub struct Dense {
-        pub start: i64,
-        pub v: Vec<Option<f64>>,
-    }
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    pub struct Run(pub i64, pub Vec<f64>, #[serde(default)] pub Vec<Option<f64>>);
 
     #[derive(Serialize, Deserialize)]
     pub struct Tier {
         pub name: String,
         pub secs: f64,
-        pub series: BTreeMap<String, Dense>,
-        /// slot, sum, count of the bucket still being filled
-        pub open: BTreeMap<String, (i64, f64, u32)>,
+        pub series: BTreeMap<String, Vec<Run>>,
+        /// slot, sum, count, extreme of the bucket still being filled
+        pub open: BTreeMap<String, (i64, f64, u32, Option<f64>)>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -651,6 +763,91 @@ mod snap {
         pub version: u32,
         pub saved: f64,
         pub tiers: Vec<Tier>,
+        /// notable events: (ts, level, kind, msg)
+        #[serde(default)]
+        pub events: Vec<(f64, String, String, String)>,
+        #[serde(default)]
+        pub stations: BTreeMap<String, StaMeta>,
+    }
+
+    fn slot(t: f64, secs: f64) -> i64 {
+        (t / secs).floor() as i64
+    }
+
+    pub fn runs(pts: &VecDeque<Pt>, secs: f64) -> Vec<Run> {
+        let mut out: Vec<Run> = vec![];
+        let mut next = i64::MIN;
+        for &(t, mean, ext) in pts {
+            let i = slot(t, secs);
+            if i != next || out.is_empty() {
+                out.push(Run(i, vec![], vec![]));
+            }
+            let r = out.last_mut().unwrap();
+            r.1.push(mean);
+            r.2.push((ext != mean).then_some(ext));
+            next = i + 1;
+        }
+        for r in &mut out {
+            if r.2.iter().all(Option::is_none) {
+                r.2.clear();
+            }
+        }
+        out
+    }
+
+    pub fn points(runs: &[Run], secs: f64) -> Vec<Pt> {
+        let mut out = vec![];
+        for Run(start, means, exts) in runs {
+            for (i, &m) in means.iter().enumerate() {
+                let t = super::round(((start + i as i64) as f64 + 0.5) * secs, 1);
+                out.push((t, m, exts.get(i).copied().flatten().unwrap_or(m)));
+            }
+        }
+        out
+    }
+
+    #[derive(Deserialize)]
+    pub struct DenseV1 {
+        pub start: i64,
+        pub v: Vec<Option<f64>>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct TierV1 {
+        pub name: String,
+        pub secs: f64,
+        pub series: BTreeMap<String, DenseV1>,
+        pub open: BTreeMap<String, (i64, f64, u32)>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct FileV1 {
+        pub tiers: Vec<TierV1>,
+    }
+
+    /// Version 1 tiers as version 2 ones; the extreme of an old slot is unknown, so it is its mean.
+    pub fn from_v1(f: FileV1) -> Vec<Tier> {
+        f.tiers.into_iter().map(|t| {
+            let series = t.series.into_iter().map(|(k, d)| {
+                let mut out: Vec<Run> = vec![];
+                let mut prev_gap = true;
+                for (i, x) in d.v.iter().enumerate() {
+                    match x {
+                        Some(x) => {
+                            if prev_gap {
+                                out.push(Run(d.start + i as i64, vec![], vec![]));
+                            }
+                            out.last_mut().unwrap().1.push(*x);
+                            prev_gap = false;
+                        }
+                        None => prev_gap = true,
+                    }
+                }
+                (k, out)
+            });
+            let open = t.open.into_iter().map(|(k, (i, s, n))| (k, (i, s, n, None)));
+            Tier { name: t.name, secs: t.secs, series: series.collect(), open: open.collect() }
+        }).collect()
     }
 }
 
@@ -725,14 +922,14 @@ mod tests {
         for (t, v) in [(60.0, 10.0), (90.0, 20.0), (119.0, 30.0), (120.0, 99.0)] {
             push_long(&mut inner, "k".into(), t, Some(v));
         }
-        // minute 1 (60..120) is closed with its average, minute 2 is still open
-        assert_eq!(inner.long.series[0]["k"], VecDeque::from([(90.0, 20.0)]));
+        // minute 1 (60..120) is closed with its average and its busiest sample, minute 2 is still open
+        assert_eq!(inner.long.series[0]["k"], VecDeque::from([(90.0, 20.0, 30.0)]));
         assert!(!inner.long.series[1].contains_key("k")); // the 10 min slot is still open
         assert_eq!(inner.history["k"].len(), 4);
         // a quiet series keeps its long tiers (and its open buckets are closed), then expires per tier
         gc(&mut inner, 120.0 + STALE_SECS + 1.0);
         assert!(!inner.history.contains_key("k"));
-        assert_eq!(inner.long.series[1]["k"], VecDeque::from([(300.0, (10.0 + 20.0 + 30.0 + 99.0) / 4.0)]));
+        assert_eq!(inner.long.series[1]["k"], VecDeque::from([(300.0, (10.0 + 20.0 + 30.0 + 99.0) / 4.0, 99.0)]));
         gc(&mut inner, 150.0 + 86400.0 + 1.0);
         assert!(inner.long.series[0].is_empty() && !inner.long.series[1].is_empty());
         gc(&mut inner, 1800.0 + 365.0 * 86400.0 + 1.0);
@@ -767,6 +964,76 @@ mod tests {
         push_long(&mut lock(&d.inner), "agg:5G:tx".into(), now, Some(30.0));
         assert!(d.restore("{").is_err());
         assert!(d.restore(r#"{"version":99,"saved":0,"tiers":[]}"#).is_err());
+        // the outage is a gap between two runs, not a run of nulls
+        let f: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let runs = f["tiers"][0]["series"]["agg:5G:tx"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs.iter().all(|r| r[2].as_array().unwrap().is_empty())); // constant input: extreme == mean everywhere
+    }
+
+    #[test]
+    fn extremes_are_max_or_min_and_runs_roundtrip() {
+        let mut inner = Inner::default();
+        for (t, v) in [(0.0, 30.0), (20.0, 10.0), (40.0, 20.0), (60.0, 0.0)] {
+            push_long(&mut inner, "sta:x:snr".into(), t, Some(v));
+            push_long(&mut inner, "sta:x:tx".into(), t, Some(v));
+        }
+        assert_eq!(inner.long.series[0]["sta:x:snr"][0], (30.0, 20.0, 10.0)); // worst SNR of the minute
+        assert_eq!(inner.long.series[0]["sta:x:tx"][0], (30.0, 20.0, 30.0)); // busiest rate of the minute
+        let pts: VecDeque<Pt> = VecDeque::from([(30.0, 1.0, 2.0), (90.0, 0.0, 0.0), (270.0, 5.0, 5.0)]);
+        let r = snap::runs(&pts, 60.0);
+        assert_eq!(r, vec![snap::Run(0, vec![1.0, 0.0], vec![Some(2.0), None]), snap::Run(4, vec![5.0], vec![])]);
+        assert_eq!(VecDeque::from(snap::points(&r, 60.0)), pts);
+    }
+
+    #[test]
+    fn tiers_are_trimmed_by_age_not_count() {
+        let mut inner = Inner::default();
+        // one point a day for 3 days in the 1 min tier: only the newest is within 24 h
+        for day in 0..3 {
+            let t = day as f64 * 86400.0;
+            push_long(&mut inner, "k".into(), t, Some(1.0));
+            push_long(&mut inner, "k".into(), t + 60.0, Some(1.0)); // closes the previous minute
+        }
+        let h = &inner.long.series[0]["k"];
+        let newest = h.back().unwrap().0;
+        assert!(h.iter().all(|p| newest - p.0 <= 86400.0), "{h:?}");
+        assert!(h.front().unwrap().0 > 86400.0, "{h:?}"); // day 0 is gone although the count is far below 1440
+        gc(&mut inner, newest + 2.0 * 86400.0); // closes the last open minute too, then ages it out
+        assert!(!inner.long.series[0].contains_key("k"));
+    }
+
+    #[test]
+    fn version_1_files_still_load() {
+        let (c, _) = collector(Default::default());
+        let slot = (now_ts() / 60.0).floor() as i64 - 10;
+        let v1 = format!(r#"{{"version":1,"saved":0,"tiers":[{{"name":"1m","secs":60.0,"series":{{"agg:5G:tx":{{"start":{slot},"v":[1.5,null,null,2.5]}}}},"open":{{"agg:5G:tx":[{},3.0,2]}}}}]}}"#, slot + 9);
+        assert_eq!(c.restore(&v1).unwrap(), 1);
+        let inner = lock(&c.inner);
+        let h = &inner.long.series[0]["agg:5G:tx"];
+        assert_eq!(h.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(), [(1.5, 1.5), (2.5, 2.5)]);
+        assert_eq!(inner.long.open[0]["agg:5G:tx"].n, 2);
+    }
+
+    #[test]
+    fn snapshot_keeps_station_details_and_notable_events() {
+        let (c, log) = collector(ControlCfg::default());
+        c.poll_once();
+        c.poll_once();
+        log.push("warn", "channel", "wlan0 link 1: channel 36 (80 MHz) -> 100 (80 MHz)");
+        let json = c.snapshot();
+        let (d, dlog) = collector(Default::default());
+        d.restore(&json).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&d.meta_json()).unwrap();
+        assert_eq!(meta["stations"]["a4:83:e7:10:20:30"]["name"], "pixel-phone");
+        assert_eq!(meta["stations"]["a4:83:e7:10:20:30"]["bands"], serde_json::json!(["2.4G", "5G", "6G"]));
+        assert!(dlog.notable().iter().any(|e| e.kind == "channel"));
+        assert!(dlog.notable().iter().any(|e| e.msg.starts_with("monitoring started")));
+        // the total and the link-quality series reach the long tiers
+        let inner = lock(&c.inner);
+        let open = &inner.long.open[0];
+        assert!(open.contains_key("agg:all:tx") && open.contains_key("sta:a4:83:e7:10:20:30:snr"));
+        assert!(open.contains_key("sta:a4:83:e7:10:20:30:retry"));
     }
 
     #[test]

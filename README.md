@@ -11,8 +11,9 @@ It shows what MLO (multi-link operation) is actually doing and helps you tune th
   prints an MLO client as one aggregated record.
 - **Traffic history** - client throughput per band or per station as stacked bars (download up, upload below),
   with a hover tooltip, legend, and totals / average / 95th percentile / peak for the shown period, plus airtime
-  busy (tx / rx / other) per link. The **Live** tab shows the last 10 min / 1 h; the **History** tab shows
-  6 h to 1 year. Optionally persisted to disk, see [Traffic history](#traffic-history).
+  busy (tx / rx / other) per link. By station it adds when each station was connected, and its SNR and TX retries.
+  The **Live** tab shows the last 10 min / 1 h; the **History** tab shows 6 h to 1 year, plus the busy hours of
+  the week and the volume per day. Optionally persisted to disk, see [Traffic history](#traffic-history).
 - **Hardware counters** (mt76 debugfs) - TX attempts / success / PER, BA misses, A-MSDU histogram, xmit queues, TWT flows, DFS background-radar state.
 - **Event log** - channel changes, stations and MLO links joining/leaving, hostapd DFS/CAC state changes, and DFS /
   radar / firmware / mt76 lines from the kernel log.
@@ -63,13 +64,20 @@ signal and SNR, one series per link for MLO clients; hover any of the four for t
 
 ![A MLO station expanded into its 2.4 / 5 / 6 GHz links](docs/screenshots/stations-mlo.png)
 
-**Hover** any chart for the value of every series at that time:
+**Hover** any chart for the value of every series at that time (the ticks above the bars are the busiest sample in
+each column):
 
-![Traffic chart with a hover tooltip showing the per-band download and upload rates](docs/screenshots/traffic-tooltip.png)
+![Traffic chart with a hover tooltip showing the per-band download and upload rates and the peak](docs/screenshots/traffic-tooltip.png)
 
-**History** - the same charts over 6 h to 1 year, here by station:
+**History** - the same charts over 6 h to 1 year, here 7 days by station, with when each station was connected.
+The hatched stretch is a time the daemon was not running:
 
-![History tab: 24 h of traffic by station and channel load per link](docs/screenshots/dashboard-history.png)
+![History tab: 7 days of traffic by station, peaks, and a connected row per station](docs/screenshots/dashboard-history.png)
+
+Further down, the channel load of each link across a channel change (6 GHz: ch 33 → 5) with the period's figures,
+and the busy hours of the week and the volume per day:
+
+![History tab: channel load per link with summaries, the weekly heat map and daily volume](docs/screenshots/history-load-patterns.png)
 
 **Channel planner** - per-subchannel neighbour occupancy, a channel recommendation and puncturing patterns:
 
@@ -133,12 +141,30 @@ Both tabs share the chart controls and behaviour:
 - **Traffic**: client throughput as stacked bars, *download* (AP to clients) on top and *upload* below, each with its
   own scale. Group **by band** (2.4 / 5 / 6 GHz) or **by station** (the 7 busiest stations in the period, the rest
   folded into "Other"; a station keeps its colour while it stays in the top 7). Click a legend entry to hide a series.
+  Stations are named by the host name from the DHCP server's leases (dnsmasq on this host: `/tmp/dhcp.leases` or
+  `/var/lib/misc/dnsmasq.leases`), else their IP address, else the MAC; the names are kept with the history, so a
+  station that left keeps its name. Randomised (locally administered) MACs are tagged in the table view.
+  **Averages / + Peaks**: a bar is the average of its column; with *+ Peaks* a tick marks the busiest single sample
+  inside it (a 2 s burst stays visible in the 1 year view).
   Below the charts: volume, average, 95th percentile and peak for the shown period, and a per-series table.
-- **Channel load** (the radio boxes on Live; its own section on History): airtime busy per link, split into this AP's TX, its RX and everything else (neighbours, noise).
+- **By station** adds a **Connected** row per station (a bar wherever it was associated; hover for its sessions and
+  connected time in the period) and a **Link quality** card with the SNR (average, and the worst sample on hover) and
+  the TX retry ratio of the stations in the chart.
+- **Channel load** (the radio boxes on Live; its own section on History): airtime busy per link, split into this
+  radio's TX (beacons included), its RX and other busy. RX counts every frame the radio decodes, so it includes
+  neighbouring networks' frames; *other busy* is busy time it could not decode (overlapping networks, interference).
   The y axis is the percentage of time the channel was busy and scales to the busiest bar, so read the labels.
-  The legend above each graph says what the colours are; hover it for the definition.
+  On History a link stays one chart across channel changes (the title lists the channels, a dashed line marks the
+  switch), and each chart lists for the period: average and peak busy, the share of busy time that was *other*, the
+  idle TX floor (what the radio sends with no clients, drawn dashed), and the client throughput per 100 % airtime
+  above that floor, a rough capacity figure. When most of the busy time is other networks it says so.
+- **Patterns** (History): average client traffic per hour of the week as a heat map, and the volume per day (hatched
+  where part of the day has no data, an orange mark under days with a channel / DFS change or a restart), over the
+  last 30 days, or the last year in the 1 year view.
 - Hover (or focus a chart and use the arrow keys) for a tooltip with every series at that time. Dashed vertical lines
-  mark channel changes and DFS events. Hatched areas mean no data was recorded (daemon not running, or not yet).
+  mark channel changes and DFS events (orange) and daemon starts (grey); these events are saved with the history.
+  Hatched areas mean no data was recorded: before the history starts, or while the daemon was not running (the bar
+  above the charts says for how long in the shown period). Idle time is an empty, unhatched stretch.
 - Colours follow the light / dark setting of the browser.
 
 ## Build
@@ -288,6 +314,11 @@ Throughput (per band and per station) and channel load are averaged into three t
 | `10m` | 10 min | 30 days | History 7 / 30 days |
 | `1h` | 1 h | 1 year | History 1 year |
 
+Each slot keeps the average of its samples and its extreme: the busiest sample for throughput, airtime and retries,
+the worst for SNR. The tiers hold the band totals (`agg:<band>:tx|rx` and the overall `agg:all:tx|rx`), per station
+throughput, SNR and TX retries (`sta:<mac>:tx|rx|snr|retry`; retries only while frames were sent), and the channel
+load of each channel a link used (`chan:<if>:<freq>:busy|tx|rx`). Points leave a tier by age.
+
 By default the history is lost when the daemon restarts. Pass `--history-file` to keep it:
 
 ```sh
@@ -350,8 +381,12 @@ restart itself as a gap. The event log (Live tab) has a line `history restored f
 and `mkdir -p` create it, `--history-file` does not).
 
 The file is loaded at start, rewritten atomically (temp file + rename) every `--history-save` seconds and once more on
-`SIGTERM` / `SIGINT`, so a normal stop or `systemctl restart` loses nothing. It is one JSON document with a dense array
-per series (a gap is a run of `null`), around 1-2 MB when full. That is rewritten as a whole each time, so on a router
+`SIGTERM` / `SIGINT`, so a normal stop or `systemctl restart` loses nothing. It is one JSON document (version 2): per
+series, runs of consecutive slots `[first slot, [averages], [extremes]]` (an extreme is only written where it differs
+from the average, and a gap costs nothing), plus the station names / addresses and the notable events (channel, DFS,
+firmware, control actions, daemon starts; up to 2000, for a year). A version 1 file from an older daemon is read and
+rewritten as version 2 at the next save (its slots have no extremes, so their peaks are their averages); 40 days of a
+home AP took about 0.6 MB. That is rewritten as a whole each time, so on a router
 with small flash point it at tmpfs-backed or external storage and use a longer interval. Downtime shows up as an
 empty stretch in the charts. Series of stations that left stay in the history until they age out of a tier.
 
@@ -425,7 +460,8 @@ Only listen on `0.0.0.0` / a LAN address on a trusted management network or behi
 | `GET /` | the dashboard |
 | `GET /api/state` | latest sample: `radios`, `stations` (with `links`), `hw`, `plan`, `airtime`, `steering`, `control`, `errors` |
 | `GET /api/history` | time series `{ key: [[ts, value], ...] }`, e.g. `sta:<mac>:l2:tx`, `sta:<mac>:snr`, `chan:wlan0:5180:busy` |
-| `GET /api/history?tier=1m\|10m\|1h` | long-term averages (24 h / 30 d / 1 y) of `agg:<band>:tx\|rx`, `sta:<mac>:tx\|rx`, `chan:<if>:<freq>:busy\|tx\|rx` |
+| `GET /api/history?tier=1m\|10m\|1h` | long-term tiers (24 h / 30 d / 1 y), `{ key: [[ts, average, extreme], ...] }`, of `agg:<band\|all>:tx\|rx`, `sta:<mac>:tx\|rx\|snr\|retry`, `chan:<if>:<freq>:busy\|tx\|rx` |
+| `GET /api/history/meta` | `{ stations: { mac: {name, ips, mlo, bands, first, last} }, events: [...] }`: what the history keeps about stations, and the notable events |
 | `GET /api/events?since=ID` | event log, oldest first; pass the last seen `id` to read incrementally |
 | `POST /api/control` | JSON action with header `X-Token`; only with `--allow-control` |
 
@@ -508,8 +544,9 @@ it with `hostapd_cli help` before enabling control, and test on a lab AP first.
   neighbour report's PHY type values for HE/EHT are unverified. Treat it as a suggestion.
 - Airtime control is a single conservative step (weight scaled by fair share / actual share), not a feedback loop.
 - The kernel log is only followed when the daemon runs as root.
-- **History is averaged and approximate.** A bar is the mean rate of its time slot (up to 1 h in the 1 year view), so
-  bursts disappear, and volumes are rate x time, not byte counters. Traffic that is not on a station (broadcast,
+- **History is averaged and approximate.** A bar is the mean rate of its time slot (up to 1 h in the 1 year view);
+  the *+ Peaks* ticks show the busiest sample, but only for time recorded by a daemon with history version 2.
+  Volumes are rate x time, not byte counters. SNR and retries are only in the history from version 2 on. Traffic that is not on a station (broadcast,
   monitor interfaces) is not counted.
 - **History is per MAC address.** Clients with randomised / rotating MACs show up as separate stations. Series of
   departed stations are kept until they age out and are not capped, so a busy public AP grows its history file.
@@ -523,6 +560,7 @@ it with `hostapd_cli help` before enabling control, and test on a lab AP first.
 - Verify and tune the control actions on hardware (hostapd `-l LINK`, BTM neighbour reports).
 - Check the neighbour width decoder against real 6 GHz / EHT beacons; 802.11k beacon requests for steering decisions.
 - History: cap the number of stored series, and a CSV / JSON export of the shown period.
+- History: the noise floor per link, to tell interference from neighbours in the channel-load charts.
 - Throughput test harness (iperf3 matrix across bandwidth / MLO mode) for regression-testing mt76 changes.
 
 ## License
